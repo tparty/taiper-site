@@ -1,6 +1,6 @@
 # 紹介サイトとフィードバックの運用
 
-このownerが紹介内容と公開snapshotを保守します。共通のNuxt rendererを使い、個人の経歴・顧客・提供実績や実運用機能は確認済みの事実だけを掲載します。新しい一覧/個別紹介のUIはlocalized-site 0.2.2候補で検証し、正式module公開後に公式registryの依存とlockへ切り替えます。検証用のlocal archive参照は製品manifestへ残しません。
+このownerが紹介内容と公開snapshotを保守します。共通のNuxt rendererを使い、個人の経歴・顧客・提供実績や実運用機能は確認済みの事実だけを掲載します。一覧・個別紹介の共通UIには、公式レジストリの `@nuxtjp/localized-site` を使用します。採用版は [`package.json`](../package.json) とロックファイルで固定します。検証用のlocal archive参照は製品manifestへ残しません。
 
 公開準備ではcontent/audience、LICENSE/NOTICE、origin/worker/source bindingを確認し、previewと実際の公開URL・内容の確認を分けます。利用数は同じ期間の公式観測を使い、未取得・期限切れ・0件を区別します。statsはunique usersや稼働保証ではありません。
 
