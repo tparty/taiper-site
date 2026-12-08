@@ -282,6 +282,24 @@ def verify_main_protection(contract, token):
             raise ValueError('Main ruleset permits unreviewed bypass')
 
 
+def deployment_tokens(is_main, env):
+    if not is_main:
+        token = env['CLOUDFLARE_API_TOKEN']
+        return token, token
+    writer = env.get('CLOUDFLARE_WORKER_DEPLOY_TOKEN', '')
+    observer = env.get('CLOUDFLARE_OBSERVE_TOKEN', '')
+    if not writer.strip() or not observer.strip() or writer == observer:
+        raise ValueError('Main deployments require distinct Worker deploy and observer tokens')
+    return writer, observer
+
+
+def wrangler_environment(env, writer):
+    isolated = {name: value for name, value in env.items()
+                if not name.startswith(('CLOUDFLARE_', 'CF_')) and
+                name not in ('GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN')}
+    return {**isolated, 'CLOUDFLARE_API_TOKEN': writer, 'WRANGLER_SEND_METRICS': 'false'}
+
+
 def deploy(root, contract, site, output, expected):
     receipt = unpack(output / 'site.tgz', expected, output / 'verified')
     is_main = os.environ.get('SITE_RELEASE_MODE') == 'main'
@@ -295,16 +313,20 @@ def deploy(root, contract, site, output, expected):
         environment = request(f"https://api.github.com/repos/{contract['repository']}/environments/{site['environment']}", os.environ['GH_TOKEN'])
         if not any(p['type'] == 'required_reviewers' and p.get('reviewers') for p in environment.get('protection_rules', [])):
             raise ValueError('Effective required reviewers missing; local-only release remains necessary')
-    token = os.environ['CLOUDFLARE_API_TOKEN']
+    writer, observer = deployment_tokens(is_main, os.environ)
+    if is_main:
+        # Keep both secrets out of child processes except for Wrangler's explicit write token.
+        os.environ.pop('CLOUDFLARE_WORKER_DEPLOY_TOKEN', None)
+        os.environ.pop('CLOUDFLARE_OBSERVE_TOKEN', None)
     prefix = f"https://api.cloudflare.com/client/v4/accounts/{site['account']}/workers"
     zone_url = f"https://api.cloudflare.com/client/v4/zones/{site['zone']}"
-    zone = request(zone_url, token)
+    zone = request(zone_url, observer)
     if zone.get('success') is not True or zone['result']['name'] != site['domain'] or zone['result']['account']['id'] != site['account'] or zone['result']['status'] != 'active':
         raise ValueError('Owned active zone mismatch')
     def dns_digest():
         records = []
         for page in range(1, 100):
-            data = request(zone_url + f'/dns_records?per_page=100&page={page}', token)
+            data = request(zone_url + f'/dns_records?per_page=100&page={page}', observer)
             if data.get('success') is not True or not isinstance(data.get('result'), list):
                 raise ValueError('DNS observation unavailable')
             records.extend(data['result'])
@@ -314,16 +336,23 @@ def deploy(root, contract, site, output, expected):
         raise ValueError('DNS observation incomplete')
     original_dns = dns_digest()
     def domains():
-        data = request(prefix + '/domains', token)
+        data = request(prefix + '/domains', observer)
         if data.get('success') is not True or not isinstance(data.get('result'), list) or data.get('result_info', {}).get('total_pages', 1) > 1 or data.get('result_info', {}).get('total_count', 0) > len(data['result']):
             raise ValueError('Incomplete Worker domain observation')
         return sorted([{k: d.get(k) for k in ['id','hostname','service','environment']} for d in data['result']], key=lambda d:d['hostname'])
     before = domains()
     if not any(d['hostname'] == site['domain'] and d['service'] == site['worker'] and d['environment'] == 'production' for d in before):
         raise ValueError('Existing production binding missing; refuse creating a new deployment target')
-    rollback = request(prefix + '/scripts/' + site['worker'] + '/deployments', token)
+    rollback = request(prefix + '/scripts/' + site['worker'] + '/deployments', observer)
     if rollback.get('success') is not True or not rollback.get('result', {}).get('deployments'):
         raise ValueError('Rollback deployment metadata missing')
+    exposure_url = prefix + '/scripts/' + site['worker'] + '/subdomain'
+    def verify_exposure():
+        exposure = request(exposure_url, observer)
+        if exposure.get('success') is not True or exposure['result'].get('enabled') is not False or exposure['result'].get('previews_enabled') is not False:
+            raise ValueError('Unexpected workers.dev or preview exposure')
+    if is_main:
+        verify_exposure()
     versions = rollback['result']['deployments'][0]['versions']
     (output / 'rollback.json').write_text(json.dumps({'worker':site['worker'],'versions':versions}) + '\n')
     config = deployment_config(site, receipt)
@@ -345,16 +374,16 @@ def deploy(root, contract, site, output, expected):
         # replay after a matching source/version; only verify those bytes above.
         wrangler = deployment_tool(root, site)
         (output / 'operation.json').write_text(json.dumps({'state':'deployment-starting; do not replay','site':site['id'],'source':receipt['source']}) + '\n')
-        subprocess.run([str(wrangler), 'deploy', '--config', str(output / 'wrangler.json')], cwd=root, check=True)
+        options = {'env': wrangler_environment(os.environ, writer)} if is_main else {}
+        subprocess.run([str(wrangler), 'deploy', '--config', str(output / 'wrangler.json')],
+                       cwd=root, check=True, **options)
     verify_assets(site['origin'], receipt['files'])
     verify_delivery(site['origin'], receipt)
     if before != domains():
         raise ValueError('Custom domain binding changed; do not replay deployment')
     if dns_digest() != original_dns:
         raise ValueError('DNS changed; do not replay deployment')
-    exposure = request(prefix + '/scripts/' + site['worker'] + '/subdomain', token)
-    if exposure.get('success') is not True or exposure['result'].get('enabled') is not False or exposure['result'].get('previews_enabled') is not False:
-        raise ValueError('Unexpected workers.dev or preview exposure')
+    verify_exposure()
     (output / 'acceptance.json').write_text(json.dumps({'site':site['id'],'source':receipt['source'],'version':site['version'],
         'origin':site['origin'],'matched_assets':sum(name not in ['_headers','_redirects'] for name in receipt['files']),'archive_sha256':expected,'custom_domains_unchanged':True,
         'dns_unchanged':True,'workers_dev_enabled':False,'preview_urls_enabled':False,'verify_only':already,'markdown_routes_verified':len(receipt['worker']['routes']),'delivery_entry_sha256':receipt['worker']['sha256']}) + '\n')

@@ -2,25 +2,20 @@
 
 公開先: https://taiper.org、Worker `taiper-site`。`.github/site-release.json` が責務・version・domain・build root・出力を束縛する正本。中央管理repoのcheckoutやcredentialは不要。
 
-1. 対象siteのversionを更新するPRをmainへマージし、requiredWorkflowsの成功を待つ。
-2. このrepoのmain commitへ `site/taiper/v<version>` のタグを付けてpushする。versionは契約と完全一致させる。
-3. `Release site from owned version tag` が無資格でbuildし、配信全fileのhashとsourceを持つarchiveを保存する。mainマージだけでは本番変更しない。
-4. 有効化済みのproduction Environmentで承認後、同じarchiveを配備・全asset照合し、rollbackと受入receiptを残す。新しいレビューWorkerやworkers.dev公開は作らない。
+## 通常の本番配備
 
-## 有効化前の設定
+1. PRをmainへマージし、同一コミットの必須CIがすべて成功することを確認する。
+2. `Release site from successful main CI` が成果物を無資格で準備し、本番Environmentで承認を待つ。同じコミットの重複実行は二重に承認しない。
+3. 承認後、同じ成果物を既存Workerへ配備し、公開されたファイル・ルートとDNS・ドメインの不変を確認する。
 
-`site-production-taiper` Environmentに実効的なrequired reviewersと `site/**` tag制限を設定する。Environment secret `CLOUDFLARE_DEPLOY_TOKEN` は既存accountとこのdomainの必要権限だけを持つ専用tokenとし、本人用の広いaccount管理tokenをコピーしない。Cloudflareはこの経路でGitHub OIDC認証を提供するものとして扱わない。Workers Scripts Writeはaccount単位の権限であり、repo/Worker単位の隔離を保証しない。より強い隔離が必要な場合はcredential broker等の別経路を設計する。
+- リポジトリ変数 `SITE_DEPLOY_ENABLED=true` と `SITE_AUTO_MAIN_DEPLOY_ENABLED=true` が必要。
+- `main` はPRと必須チェック `repository-policy`・`site-source` を要求し、ルールセットでバイパスを許可しない。
+- `site-production-taiper` でブランチ `main` を明示的に許可し、既存タグ許可と必須レビューを維持する。
+- 本番Environmentに、`taiper-site` だけの Individual Workers Editor を付与した `CLOUDFLARE_WORKER_DEPLOY_TOKEN` と、`taiper.org` の Zone/DNS Read および Workers Metadata Read-Only を付与した `CLOUDFLARE_OBSERVE_TOKEN` を別々に保存する。配備ジョブはCloudflare APIの照合を読み取り用で実行し、Wranglerに渡すCloudflareトークンはWorker専用の配備用だけ。通常経路から旧トークンへの自動切り替えはしない。
+- 配備結果が不明なときは配備履歴と受入記録を確認する。再実行で再配備しない。
 
-設定と既存bindingを確認後、repo variable `SITE_DEPLOY_ENABLED=true` で有効化する。未設定ではarchive準備までに止まり、SummaryにNOT DEPLOYEDを表示する。必要なprovider/Environment設定をソース修正だけで完了扱いにしない。private repoではGitHub planによりrequired reviewersが使えない場合があり、実効的な承認が確認できるまで自動配備を有効にしない。
+## タグによる例外公開
 
-実行例（versionは契約から解決）:
+通常のmain配備とは別経路。別途承認された例外公開では、契約と同じ版のタグ `site/taiper/v<version>` の初回pushのみを使い、既存Environmentの必須レビューを維持する。この経路のみ既存の `CLOUDFLARE_DEPLOY_TOKEN` を使用する。既存のロールバック記録からの復旧は別操作とする。
 
-```sh
-release_tag=$(python3 -c 'import json; s=json.load(open(".github/site-release.json"))["sites"][0]; print("site/"+s["id"]+"/v"+s["version"])')
-git tag "$release_tag"
-git push origin "$release_tag"
-```
-
-初回tag pushだけがwrite可能。rerun/手動実行では既に同じsource/versionが配信されている場合のread-backのみ許可し、失敗を理由にdeployを自動再試行しない。古いversionへの切戻しは保存されたrollback versionとreceiptを確認した別操作として扱う。artifact/receiptは90日保存し、長期保存はこのrepoのRelease/保管経路へ移す。private sourceを公開に変更する操作は含まない。
-
-参考: [Cloudflare GitHub Actions](https://developers.cloudflare.com/workers/ci-cd/external-cicd/github-actions/)、[GitHub Environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)。
+成果物と受入記録は90日保存する。長期保存は正式な保管先を使う。

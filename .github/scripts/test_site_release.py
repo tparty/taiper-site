@@ -7,7 +7,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
-from site_release import select, selected_site, pack, unpack, admit, admit_main, deploy, deployment_config, verify_main_protection, verify_assets, deployment_tool
+from site_release import select, selected_site, pack, unpack, admit, admit_main, deploy, deployment_config, verify_main_protection, verify_assets, deployment_tool, deployment_tokens
 from subprocess import CompletedProcess
 
 
@@ -170,12 +170,16 @@ class SiteReleaseTests(unittest.TestCase):
     def test_new_main_commit_can_deploy_with_the_same_version(self):
         _, digest = self.prepare()
         provider = self.provider(False)
+        provider_calls = []
         def response(url, token=None):
             if url == 'https://example.org/.well-known/release.json':
                 return {'site': 'example', 'purpose': 'production', 'source_sha': 'a' * 40, 'version': '0.1.0'}
+            self.assertEqual(token, 'synthetic-reader')
+            provider_calls.append(url)
             return provider(url, token)
         env = {**self.env, 'SITE_RELEASE_MODE': 'main', 'SITE_RELEASE_SOURCE_SHA': 'b' * 40,
-               'GH_TOKEN': 'synthetic', 'CLOUDFLARE_API_TOKEN': 'synthetic',
+               'GH_TOKEN': 'synthetic', 'CLOUDFLARE_API_TOKEN': 'legacy-token',
+               'CLOUDFLARE_WORKER_DEPLOY_TOKEN': 'synthetic-writer', 'CLOUDFLARE_OBSERVE_TOKEN': 'synthetic-reader',
                'GITHUB_EVENT_NAME': 'workflow_run', 'GITHUB_RUN_ATTEMPT': '1'}
         with patch.dict('os.environ', env), patch('site_release.request', side_effect=response), \
                 patch('site_release.admit_main') as admission, patch('site_release.verify_main_protection'), patch('site_release.verify_assets'), \
@@ -183,6 +187,22 @@ class SiteReleaseTests(unittest.TestCase):
                 patch('site_release.subprocess.run') as run:
             deploy(self.root, self.contract, self.site, self.root/'archive', digest)
             admission.assert_called_once(); run.assert_called_once()
+            child_env = run.call_args.kwargs['env']
+            self.assertEqual(child_env['CLOUDFLARE_API_TOKEN'], 'synthetic-writer')
+            for name in ['CLOUDFLARE_OBSERVE_TOKEN', 'CLOUDFLARE_WORKER_DEPLOY_TOKEN', 'GH_TOKEN']:
+                self.assertNotIn(name, child_env)
+            self.assertNotIn('synthetic-reader', child_env.values())
+            self.assertNotIn('legacy-token', child_env.values())
+        self.assertEqual(sum(u.endswith('/subdomain') for u in provider_calls), 2)
+
+    def test_main_tokens_fail_closed_without_both_distinct_credentials(self):
+        legacy = {'CLOUDFLARE_API_TOKEN': 'legacy'}
+        self.assertEqual(deployment_tokens(False, legacy), ('legacy', 'legacy'))
+        for env in [legacy, {**legacy, 'CLOUDFLARE_WORKER_DEPLOY_TOKEN': 'writer'},
+                    {**legacy, 'CLOUDFLARE_OBSERVE_TOKEN': 'reader'},
+                    {'CLOUDFLARE_WORKER_DEPLOY_TOKEN': 'same', 'CLOUDFLARE_OBSERVE_TOKEN': 'same'}]:
+            with self.assertRaises(ValueError):
+                deployment_tokens(True, env)
 
     def test_matching_production_is_verified_without_redeployment_on_manual_recovery(self):
         _,digest=self.prepare()
